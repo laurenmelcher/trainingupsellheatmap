@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Customer Courses by Category</title>
+
+  <!-- Chart.js + Data Labels plugin -->
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-datalabels@2"></script>
+
+  <style>
+    body { font-family: system-ui, -apple-system, Segoe UI, sans-serif; margin: 0; padding: 24px; background:#f5f5f8; }
+    .card { max-width: 980px; margin: 0 auto; background: #fff; border-radius: 16px; padding: 20px 22px; box-shadow: 0 10px 25px rgba(0,0,0,.08); }
+    h1 { margin: 0 0 10px; font-size: 20px; }
+    .row { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin: 10px 0 14px; }
+    label { font-weight: 600; }
+    select, input[type="file"] { padding: 8px 10px; border-radius: 999px; border: 1px solid #ccc; font-size: 14px; }
+    .hint { color:#666; font-size: 13px; margin: 0 0 12px; }
+    canvas { max-height: 520px; }
+    .status { font-size: 13px; color:#444; margin-top: 8px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Customer Courses by Category</h1>
+
+    <p class="hint">
+      Upload the CSV export of the heatmap. Then select a customer to generate a pie chart.
+      (Groups Casino Essentials + Professional Development, and excludes 3rd party.)
+    </p>
+
+    <div class="row">
+      <label for="csvFile">Heatmap CSV:</label>
+      <input id="csvFile" type="file" accept=".csv" />
+      <label for="customerSelect">Customer:</label>
+      <select id="customerSelect" disabled></select>
+    </div>
+
+    <canvas id="chart"></canvas>
+    <div id="status" class="status"></div>
+  </div>
+
+<script>
+  // Register Data Labels plugin
+  Chart.register(ChartDataLabels);
+
+  // --- Grouping / exclusion rules ---
+  const casinoEssentialsHeaders = new Set([
+    "cage", "credit counts", "casino essentials", "casino essentials."
+  ]);
+
+  const profDevHeaders = new Set([
+    "hr compliance",
+    "dei",
+    "hr skills/workforce management",
+    "communication skills",
+    "microsoft",
+    "microsfot",
+    "leadership and management",
+    "soft skills"
+  ]);
+
+  function isThirdPartyHeader(hdrLower) {
+    // excludes any header that contains "3rd party" / "third party" (with or without hyphen)
+    const h = hdrLower.replace(/\s+/g, " ").trim();
+    return (h.includes("3rd") && h.includes("party")) || (h.includes("third") && h.includes("party"));
+  }
+
+  function addTo(obj, key, val) {
+    if (!obj[key]) obj[key] = 0;
+    obj[key] += val;
+  }
+
+  function aggregateRow(headers, values) {
+    const out = {};
+    for (let i = 0; i < headers.length; i++) {
+      const hdr = (headers[i] ?? "").toString().trim();
+      if (!hdr) continue;
+
+      const hdrLower = hdr.toLowerCase().trim();
+      if (isThirdPartyHeader(hdrLower)) continue;
+
+      const raw = values[i];
+      const v = Number(raw);
+      if (!v || isNaN(v)) continue;
+
+      if (casinoEssentialsHeaders.has(hdrLower)) {
+        addTo(out, "Casino Essentials", v);
+      } else if (profDevHeaders.has(hdrLower)) {
+        addTo(out, "Professional Development", v);
+      } else {
+        addTo(out, hdr, v);
+      }
+    }
+    return out;
+  }
+
+  // --- CSV parsing (handles simple CSV, quoted fields) ---
+  function parseCSV(text) {
+    const rows = [];
+    let row = [], cell = "", inQuotes = false;
+
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i];
+      const next = text[i+1];
+
+      if (c === '"' && inQuotes && next === '"') { cell += '"'; i++; continue; }
+      if (c === '"') { inQuotes = !inQuotes; continue; }
+
+      if (c === "," && !inQuotes) { row.push(cell); cell = ""; continue; }
+      if ((c === "\n" || c === "\r") && !inQuotes) {
+        if (c === "\r" && next === "\n") i++;
+        row.push(cell);
+        if (row.some(x => x !== "")) rows.push(row);
+        row = []; cell = "";
+        continue;
+      }
+      cell += c;
+    }
+    row.push(cell);
+    if (row.some(x => x !== "")) rows.push(row);
+    return rows;
+  }
+
+  let heatmap = [];      // array of { customer, categories: {k:v} }
+  let chartInstance = null;
+
+  const fileInput = document.getElementById("csvFile");
+  const customerSelect = document.getElementById("customerSelect");
+  const statusEl = document.getElementById("status");
+  const ctx = document.getElementById("chart").getContext("2d");
+
+  function setStatus(msg) { statusEl.textContent = msg; }
+
+  function buildChart(customerIdx) {
+    const rec = heatmap[customerIdx];
+    if (!rec) return;
+
+    const labels = Object.keys(rec.categories);
+    const data = Object.values(rec.categories);
+
+    if (chartInstance) chartInstance.destroy();
+
+    chartInstance = new Chart(ctx, {
+      type: "pie",
+      data: { labels, datasets: [{ data }] },
+      options: {
+        responsive: true,
+        plugins: {
+          title: {
+            display: true,
+            text: "Courses by Category - " + rec.customer
+          },
+          legend: {
+            position: "right"
+          },
+          tooltip: {
+            callbacks: {
+              label: function (context) {
+                const label = context.label || "";
+                const value = context.raw || 0;
+                const total = data.reduce((a, b) => a + b, 0);
+                const pct = total ? ((value / total) * 100).toFixed(1) : 0;
+                return `${label}: ${value} (${pct}%)`;
+              }
+            }
+          },
+          // Data labels on slices
+          datalabels: {
+            color: "#ffffff",
+            font: {
+              weight: "bold",
+              size: 12
+            },
+            formatter: function (value, context) {
+              const dataset = context.chart.data.datasets[0].data;
+              const total = dataset.reduce((a, b) => a + b, 0);
+              const pct = total ? ((value / total) * 100).toFixed(1) : 0;
+              const label = context.chart.data.labels[context.dataIndex] || "";
+              return `${label}\n${value} (${pct}%)`;
+            }
+          }
+        }
+      }
+    });
+  }
+
+  fileInput.addEventListener("change", async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    const text = await file.text();
+    const rows = parseCSV(text);
+
+    if (rows.length < 2) {
+      setStatus("CSV didn’t contain enough rows. Make sure row 1 is headers and there are customer rows below.");
+      return;
+    }
+
+    // Row 1 headers: column A = customer name; columns B.. = categories
+    const headerRow = rows[0];
+    const categoryHeaders = headerRow.slice(1);
+
+    heatmap = [];
+    for (let r = 1; r < rows.length; r++) {
+      const row = rows[r];
+      const customer = (row[0] ?? "").toString().trim();
+      if (!customer) continue;
+
+      const vals = row.slice(1);
+      const aggregated = aggregateRow(categoryHeaders, vals);
+      const total = Object.values(aggregated).reduce((a,b)=>a+b, 0);
+      if (total <= 0) continue;
+
+      heatmap.push({ customer, categories: aggregated });
+    }
+
+    if (heatmap.length === 0) {
+      setStatus("No customers with non-zero included categories found (after exclusions/grouping).");
+      customerSelect.innerHTML = "";
+      customerSelect.disabled = true;
+      if (chartInstance) chartInstance.destroy();
+      return;
+    }
+
+    // populate dropdown
+    customerSelect.innerHTML = "";
+    heatmap.forEach((rec, idx) => {
+      const opt = document.createElement("option");
+      opt.value = idx;
+      opt.textContent = rec.customer;
+      customerSelect.appendChild(opt);
+    });
+
+    customerSelect.disabled = false;
+    customerSelect.value = "0";
+    buildChart(0);
+    setStatus(`Loaded ${heatmap.length} customers from CSV.`);
+  });
+
+  customerSelect.addEventListener("change", (e) => {
+    const idx = parseInt(e.target.value, 10);
+    if (!isNaN(idx)) buildChart(idx);
+  });
+</script>
+</body>
+</html>
